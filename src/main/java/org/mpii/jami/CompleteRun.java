@@ -178,6 +178,8 @@ public class CompleteRun{
             logger.error("Computation on this object was previously finished.");
         }
 
+        long timeStart = System.currentTimeMillis();
+
         InteractionData interactions = new InteractionData();
 
         if(tripleFormat){
@@ -213,6 +215,33 @@ public class CompleteRun{
 
         if(geneExpr.getNumberOfSamples() != miRExpr.getNumberOfSamples())
             throw new IOException("Gene and miRNA expression files have differing sample numbers.");
+
+        // Filter triplets based on correlations
+        List<Triplet> originalTriplets = new ArrayList<>(interactions.getTriplets());
+        interactions.getTriplets().clear();
+        for(Triplet t : originalTriplets) {
+            String g1 = t.getGeneOne();
+            String g2 = t.getGeneTwo();
+            String mir = t.getMiRNA();
+            Integer g1Idx = geneExpr.getNameToData().get(g1);
+            Integer g2Idx = geneExpr.getNameToData().get(g2);
+            Integer mirIdx = miRExpr.getNameToData().get(mir);
+            if(g1Idx == null || g2Idx == null || mirIdx == null) {
+                interactions.getTriplets().add(t); // keep for later invalid marking
+                continue;
+            }
+            List<Double> g1Expr = geneExpr.getExpressionData().get(g1Idx);
+            List<Double> g2Expr = geneExpr.getExpressionData().get(g2Idx);
+            List<Double> mirExpr = miRExpr.getExpressionData().get(mirIdx);
+            double corrG1G2 = computeCorrelation(g1Expr, g2Expr);
+            double corrMirG1 = computeCorrelation(mirExpr, g1Expr);
+            double corrMirG2 = computeCorrelation(mirExpr, g2Expr);
+            boolean keep = false;
+            if(corrG1G2 > 0 && corrMirG1 < 0 && corrMirG2 < 0) keep = true;
+            // if(corrG1G2 < 0 && corrMirG1 > 0 && corrMirG2 > 0) keep = true;
+            if(keep) interactions.getTriplets().add(t);
+        }
+        logger.info("After correlation filtering: " + interactions.getTriplets().size() + " triplets remaining.");
 
         initialCube = IterativePartitioning.getInitialCube(geneExpr.getNumberOfSamples());
 
@@ -255,59 +284,19 @@ public class CompleteRun{
 
         if(this.method == "cupid") CMIComplete.initRandomized(geneExpr.getNumberOfSamples(), numberOfPermutations);
 
-        //parallelization
-        ForkJoinPool fjpool;
-
-        if(numberOfThreads == -1)
-             fjpool = ForkJoinPool.commonPool();
-        else fjpool = new ForkJoinPool(numberOfThreads);
-
-        long timeStart=System.currentTimeMillis();
-
-        logger.info("Computing CMI and p-values...");
-
-        //the following scheduling is only for the progress bar
-        //with this complicated construct we make sure that only the main thread is tasked with keeping track
-        int numberOfElementsPerBatch = this.batchSize;
-        int numberOfBatches = (this.triplets.size()+numberOfElementsPerBatch-1)/numberOfElementsPerBatch;
-        AtomicInteger currentBatch = new AtomicInteger(0);
-        ScheduledExecutorService es = Executors.newScheduledThreadPool(1);
-
-        ScheduledFuture<?> f = es.scheduleWithFixedDelay(new Runnable() {
-            double progress = 0;
-            public void run() {
-                double newProgress = (double) currentBatch.get() / numberOfBatches;
-
-                if ((newProgress - progress) > progressMinDiff) {
-                    progress = newProgress;
-                    Progressbar.updateProgress(progress);
-                }
-            }
-        }, 100, 100, TimeUnit.MILLISECONDS);
-
+        // Group by pair and apply early stopping for Plan 2
+        Map<String, List<Triplet>> tripletsByPair = this.triplets.stream().collect(Collectors.groupingBy(t -> t.getGeneOne() + "_" + t.getGeneTwo()));
         List<List<Double>> immutableGeneExpression = Collections.unmodifiableList(geneExpr.getExpressionData());
         List<List<Double>> immutableMiRNAExpression = Collections.unmodifiableList(miRExpr.getExpressionData());
+        this.triplets = tripletsByPair.values().stream()
+            .map(pair -> processPair(pair, immutableGeneExpression, immutableMiRNAExpression))
+            .flatMap(List::stream)
+            .collect(Collectors.toList());
 
-        Progressbar.updateProgress(0.0);
+        logger.info("After early stopping per pair: " + this.triplets.size() + " triplets remaining.");
 
-        List<List<Triplet>> batches = fjpool.submit(() ->
-            IntStream.range(0, numberOfBatches)
-                    .mapToObj(i -> this.triplets.subList(i*numberOfElementsPerBatch,
-                            Math.min(this.triplets.size(), (i+1)*numberOfElementsPerBatch)))
-                    .parallel()
-                    .map(batch -> batch.stream()
-                            .map(triplet -> computeCMI(triplet, immutableGeneExpression, immutableMiRNAExpression))
-                            .collect(Collectors.toList()))
-                    .peek(batch -> currentBatch.getAndIncrement())
-                    .collect(Collectors.toList())
-                    ).get();
-
-        this.triplets = BenjaminiHochberg.adjustPValues(batches.stream()
-                .flatMap(batch -> batch.stream())
-                .collect(Collectors.toList()));
-
-        f.cancel(true);
-        es.shutdown();
+        // Apply Benjamini-Hochberg correction
+        this.triplets = BenjaminiHochberg.adjustPValues(this.triplets);
 
         this.completed = true;
 
@@ -515,7 +504,33 @@ public class CompleteRun{
 
     }
 
+    private double computeCorrelation(List<Double> x, List<Double> y) {
+        double sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0, sumY2 = 0;
+        int n = x.size();
+        for(int i = 0; i < n; i++) {
+            double xi = x.get(i);
+            double yi = y.get(i);
+            sumX += xi;
+            sumY += yi;
+            sumXY += xi * yi;
+            sumX2 += xi * xi;
+            sumY2 += yi * yi;
+        }
+        double numerator = n * sumXY - sumX * sumY;
+        double denominator = Math.sqrt((n * sumX2 - sumX * sumX) * (n * sumY2 - sumY * sumY));
+        if(denominator == 0) return 0;
+        return numerator / denominator;
+    }
 
-
+    private List<Triplet> processPair(List<Triplet> pair, List<List<Double>> geneExpr, List<List<Double>> mirExpr) {
+        List<Triplet> results = new ArrayList<>();
+        for(Triplet t : pair) {
+            Triplet computed = computeCMI(t, geneExpr, mirExpr);
+            results.add(computed);
+            // Early stopping: if p-value < 0.1, assume significant and stop checking other miRNAs for this pair
+            if(computed.getpValue() < 0.1) break;
+        }
+        return results;
+    }
 
 }
